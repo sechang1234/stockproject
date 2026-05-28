@@ -2,6 +2,7 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import plotly.express as px
+import requests  # 차단 우회를 위한 라이브러리 추가
 from datetime import datetime, timedelta
 
 # --- 페이지 설정 ---
@@ -17,7 +18,7 @@ st.markdown("yfinance 데이터를 활용해 한국과 미국 주요 주식 및 
 # --- 사이드바 설정 ---
 st.sidebar.header("🔍 설정")
 
-# 1. 비교할 주식 선택
+# 비교할 주식 선택
 ticker_dict = {
     "삼성전자 (KR)": "005930.KS",
     "SK하이닉스 (KR)": "000660.KS",
@@ -35,7 +36,7 @@ selected_names = st.sidebar.multiselect(
     default=["삼성전자 (KR)", "코스피 지수 (KR)", "애플 (US)", "S&P 500 (US)"]
 )
 
-# 2. 기간 선택
+# 기간 선택
 today = datetime.today()
 one_year_ago = today - timedelta(days=365)
 
@@ -46,34 +47,53 @@ if start_date >= end_date:
     st.error("시작일은 종료일보다 빨라야 합니다.")
     st.stop()
 
-# --- 데이터 로드 함수 ---
+# --- 데이터 로드 함수 (차단 우회 로직 반영) ---
 @st.cache_data(ttl=3600)  # 1시간 동안 캐시 유지
 def load_data(names, start, end):
+    if not names:
+        return pd.DataFrame()
+        
+    # 1. 야후 파이낸스 차단을 우회하기 위해 일반 브라우저 헤더(User-Agent)를 설정한 세션 생성
+    session = requests.Session()
+    session.headers.update({
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+    })
+    
+    # 선택된 종목들의 티커 리스트 생성
+    tickers = [ticker_dict[name] for name in names]
+    
+    # 2. 개별 루프 대신 yf.download를 사용해 단 한 번의 요청으로 모든 데이터를 가져옴 (핵심!)
+    df = yf.download(tickers, start=start, end=end, session=session)
+    
     combined_df = pd.DataFrame()
     
-    for name in names:
-        ticker = ticker_dict[name]
-        # yfinance의 history 함수를 사용해 안정적으로 종가 데이터를 가져옵니다.
-        stock = yf.Ticker(ticker)
-        df = stock.history(start=start, end=end)
+    if not df.empty:
+        # 날짜 포맷을 timezone-naive로 통일
+        df.index = df.index.tz_localize(None)
         
-        if not df.empty:
-            # 날짜 포맷을 timezone-naive로 통일
-            df.index = df.index.tz_localize(None)
-            combined_df[name] = df['Close']
-            
+        # 선택한 종목이 1개일 때와 여러 개일 때 yf.download가 반환하는 DataFrame 구조가 다름을 처리
+        if len(tickers) == 1:
+            name = names[0]
+            if 'Close' in df.columns:
+                combined_df[name] = df['Close']
+        else:
+            for name in names:
+                ticker = ticker_dict[name]
+                if 'Close' in df.columns and ticker in df['Close'].columns:
+                    combined_df[name] = df['Close'][ticker]
+                    
     return combined_df
 
 # --- 데이터 처리 및 시각화 ---
 if selected_names:
-    with st.spinner("주가 데이터를 가져오는 중입니다..."):
+    with st.spinner("야후 파이낸스에서 데이터를 안전하게 가져오는 중..."):
         raw_data = load_data(selected_names, start_date, end_date)
         
     if not raw_data.empty:
-        # 결측치 처리 (휴장일 등이 다를 수 있으므로 선형 보간 후 앞뒤 결측치 채움)
+        # 결측치 처리 (휴장일 보간)
         raw_data = raw_data.interpolate(method='linear').bfill().ffill()
         
-        # 누적 수익률 계산: (현재 가격 / 시작 가격 - 1) * 100
+        # 누적 수익률 계산
         return_data = (raw_data / raw_data.iloc[0] - 1) * 100
         
         # --- 주요 지표(Metrics) 표시 ---
@@ -85,7 +105,6 @@ if selected_names:
                 current_price = raw_data[name].iloc[-1]
                 total_return = return_data[name].iloc[-1]
                 
-                # 한국 주식과 미국 주식의 화폐 단위 표기 구분
                 unit = "원" if "(KR)" in name else "$"
                 
                 cols[i].metric(
@@ -99,7 +118,6 @@ if selected_names:
         # --- 차트 시각화 ---
         st.subheader("📊 기간 내 누적 수익률 (%) 추이")
         
-        # Plotly를 이용한 대화형 라인 차트
         fig = px.line(
             return_data,
             x=return_data.index,
@@ -108,7 +126,6 @@ if selected_names:
             title=f"선택 기간 수익률 비교 ({start_date} ~ {end_date})"
         )
         
-        # 차트 레이아웃 깔끔하게 조정
         fig.update_layout(
             hovermode="x unified",
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
@@ -122,6 +139,6 @@ if selected_names:
             st.dataframe(raw_data.sort_index(ascending=False), use_container_width=True)
             
     else:
-        st.warning("선택한 기간에 해당하는 데이터가 없습니다.")
+        st.sidebar.error("데이터를 가져오지 못했습니다. 잠시 후 다시 시도하거나 기간을 변경해 주세요.")
 else:
     st.info("사이드바에서 비교할 종목을 한 개 이상 선택해 주세요.")
